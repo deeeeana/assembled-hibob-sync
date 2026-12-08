@@ -1,0 +1,20 @@
+{
+  "types": {
+    "7fb4234c-5496-4201-ae96-544779bd42d1": {
+      "assembled_name": "Vacation",
+      "hibob_policy_type": "Paid Vacation"
+    },
+    "48a4bad8-bbb1-413c-9c3e-88b3587e96db": {
+      "assembled_name": "Sickleave",
+      "hibob_policy_type": "Sick leave"
+    },
+    "1e4b1233-1426-49cb-94aa-0bc7a1558995": {
+      "assembled_name": "Comp. for Weekend Work",
+      "hibob_policy_type": "Day off for Weekend worked"
+    },
+    "ba64ed21-f763-486f-8087-263cc217b036": {
+      "assembled_name": "Comp. for Bank Holiday",
+      "hibob_policy_type": "Day off for Bank Holiday worked"
+    }
+  }
+}
