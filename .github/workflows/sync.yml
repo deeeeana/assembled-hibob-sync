@@ -1,0 +1,57 @@
+name: Sync Assembled to HiBob
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # каждые 30 минут (GitHub может задерживать запуск на несколько минут)
+  workflow_dispatch:          # кнопка "Run workflow" для ручного запуска
+
+# не запускать два синка одновременно
+concurrency:
+  group: sync-timeoff
+  cancel-in-progress: false
+
+permissions:
+  contents: write             # нужно, чтобы сохранять state.db и review.csv обратно в репозиторий
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      ASSEMBLED_API_KEY: ${{ secrets.ASSEMBLED_API_KEY }}
+      HIBOB_SERVICE_USER_ID: ${{ secrets.HIBOB_SERVICE_USER_ID }}
+      HIBOB_SERVICE_USER_TOKEN: ${{ secrets.HIBOB_SERVICE_USER_TOKEN }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+      HIBOB_BASE_URL: https://api.hibob.com/v1
+      HIBOB_SKIP_APPROVAL: "true"
+      DEFAULT_TZ: Europe/Nicosia
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      - name: Sync
+        id: sync
+        continue-on-error: true
+        run: python sync_timeoff.py run --min-end-date 2026-12-08 --apply
+
+      - name: Save state
+        run: |
+          git config user.name "sync-bot"
+          git config user.email "sync-bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Изменений нет"
+          else
+            git commit -m "sync state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            git push
+          fi
+
+      - name: Fail if sync had errors
+        if: steps.sync.outcome == 'failure'
+        run: exit 1
