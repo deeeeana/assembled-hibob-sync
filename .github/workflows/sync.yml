@@ -40,6 +40,11 @@ jobs:
         continue-on-error: true
         run: python sync_timeoff.py run --min-end-date 2026-12-08 --apply
 
+      - name: Sync shifts (work on weekends and holidays)
+        id: shifts
+        continue-on-error: true
+        run: python sync_timeoff.py shift-sync --days-back 14 --apply
+
       - name: Save state
         run: |
           git config user.name "sync-bot"
@@ -53,5 +58,5 @@ jobs:
           fi
 
       - name: Fail if sync had errors
-        if: steps.sync.outcome == 'failure'
+        if: steps.sync.outcome == 'failure' || steps.shifts.outcome == 'failure'
         run: exit 1
