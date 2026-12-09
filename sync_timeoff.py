@@ -45,6 +45,7 @@ class Config:
         self.skip_approval = env("HIBOB_SKIP_APPROVAL", "true").lower() == "true"
         self.approver = env("HIBOB_APPROVER_ID")
         self.default_tz = env("DEFAULT_TZ", "Europe/Nicosia")
+        self.shift_policy = env("SHIFT_POLICY", "Shift")
         _m = env("MIN_END_DATE")  # не переносить заявки, закончившиеся раньше этой даты
         self.min_end_date = datetime.fromisoformat(_m).date() if _m else None
         self.only_email = None  # пилот: переносить заявки только этого сотрудника (--only-email)
@@ -196,6 +197,98 @@ class HiBob:
                 break
         self._emp_cache[email] = emp_id
         return emp_id
+
+    def employee_calendar_fields(self, email):
+        """Запасной путь: (calendarId, siteId) из карточки сотрудника через /people/search."""
+        body = {"fields": ["root.id", "payroll.employment.calendarId", "work.siteId"],
+                "filters": [{"fieldPath": "root.email", "operator": "equals", "values": [email]}]}
+        data = self._call("POST", "/people/search", json=body).json()
+        for e in data.get("employees", []):
+            def pick(flat, *path):
+                if flat in e:
+                    return e[flat]
+                cur = e
+                for k in path:
+                    cur = cur.get(k) if isinstance(cur, dict) else None
+                return cur
+            cal = pick("payroll.employment.calendarId", "payroll", "employment", "calendarId")
+            site = pick("work.siteId", "work", "siteId")
+            return (str(cal) if cal not in (None, "") else None, str(site) if site not in (None, "") else None)
+        return (None, None)
+
+    def employees_bulk(self):
+        """Один запрос на всех: {email: (calendarId, siteId)}."""
+        body = {"fields": ["root.id", "root.email", "payroll.employment.calendarId", "work.siteId"]}
+        data = self._call("POST", "/people/search", json=body).json()
+        out = {}
+        for e in data.get("employees", []):
+            def pick(flat, *path):
+                if flat in e:
+                    return e[flat]
+                cur = e
+                for k in path:
+                    cur = cur.get(k) if isinstance(cur, dict) else None
+                return cur
+            email = (pick("root.email", "root", "email") or e.get("email") or "").strip().lower()
+            cal = pick("payroll.employment.calendarId", "payroll", "employment", "calendarId")
+            site = pick("work.siteId", "work", "siteId")
+            if email:
+                out[email] = (str(cal) if cal not in (None, "") else None,
+                              str(site) if site not in (None, "") else None)
+        return out
+
+    def employee_calendars(self, emp_ids):
+        """{employeeId: calendarId} — эффективный праздничный календарь сотрудника."""
+        out = {}
+        ids = list(emp_ids)
+        for i in range(0, len(ids), 1000):
+            cursor = None
+            while True:
+                body = {"fields": ["/employeeCalendar/employeeId", "/employeeCalendar/calendarId"],
+                        "filters": [{"fieldId": "/employeeCalendar/employeeId", "operator": "equals",
+                                     "values": ids[i:i + 1000]}],
+                        "limit": 1000}
+                if cursor:
+                    body["cursor"] = cursor
+                data = self._call("POST", "/timeoff/calendars/employees/search", json=body).json()
+                for it in data.get("items", []):
+                    out[str(it.get("/employeeCalendar/employeeId"))] = it.get("/employeeCalendar/calendarId")
+                cursor = (data.get("response_metadata") or {}).get("next_cursor")
+                if not cursor:
+                    break
+        return out
+
+    def holidays_by_calendar(self, date_from, date_to):
+        """{calendarId: {date: название}} — выходные по праздникам (целый день)."""
+        out, cursor = {}, None
+        self.holidays_by_site = {}
+        while True:
+            body = {"filters": [
+                        {"fieldId": "/calendarEvent/startDate", "operator": "from", "values": [date_from.isoformat()]},
+                        {"fieldId": "/calendarEvent/startDate", "operator": "to", "values": [date_to.isoformat()]}],
+                    "limit": 500}
+            if cursor:
+                body["cursor"] = cursor
+            data = self._call("POST", "/timeoff/calendars/events/search", json=body).json()
+            for ev in data.get("items", []):
+                if ev.get("/calendarEvent/datePortion", "all_day") != "all_day":
+                    continue
+                if ev.get("/calendarEvent/isWorkingDay") is True:
+                    continue
+                cal = str(ev.get("/calendarEvent/calendarId"))
+                d0 = datetime.fromisoformat(ev["/calendarEvent/startDate"]).date()
+                d1 = datetime.fromisoformat(ev.get("/calendarEvent/endDate") or ev["/calendarEvent/startDate"]).date()
+                d = d0
+                while d <= d1:
+                    name = ev.get("/calendarEvent/name") or "holiday"
+                    out.setdefault(cal, {})[d] = name
+                    site = ev.get("/calendarEvent/siteId")
+                    if site is not None:
+                        self.holidays_by_site.setdefault(str(site), {})[d] = name
+                    d += timedelta(days=1)
+            cursor = (data.get("response_metadata") or {}).get("next_cursor")
+            if not cursor:
+                return out
 
     def policy_types(self):
         return self._call("GET", "/timeoff/policy-types").json()
@@ -492,6 +585,202 @@ def parse_since(text):
     return dt.timestamp()
 
 
+# Типы активностей Assembled, которые НЕ считаются работой (отсутствия, перерывы, овертайм: он идёт отдельным потоком).
+NON_WORK_TYPES = {
+    "7fb4234c-5496-4201-ae96-544779bd42d1",  # Vacation
+    "48a4bad8-bbb1-413c-9c3e-88b3587e96db",  # Sickleave
+    "1e4b1233-1426-49cb-94aa-0bc7a1558995",  # Comp. for Weekend Work
+    "ba64ed21-f763-486f-8087-263cc217b036",  # Comp. for Bank Holiday
+    "5f43faa0-ea42-4028-9f71-99bf6e520d36",  # Bank Holiday -- OFF
+    "01daf040-7cc7-44c5-b342-c3e69d3c4441",  # Childcare leave
+    "f122fcb7-9312-4cb6-b216-cd8e3898125a",  # bereavement leave
+    "28267850-700d-48db-ad51-e0a6cf4d91e7",  # unavailable
+    "904ee3c1-2090-4ab5-a18a-1234017bad45",  # Doctors appointment
+    "016b34e0-86ac-46cd-9e2b-76beb19a7360",  # On Demand
+    "3ef79f6d-4007-4cdb-894f-f2a16dd1fc06",  # Overtime
+    "76aefbd8-b369-4461-b578-f1aea40ff576",  # OT- All in Active
+    "8b6f0411-09eb-44ef-94c6-06e9d45524a2",  # Lunch
+    "db3a7c75-ac71-4cb2-858d-550df7c9b8db",  # Break
+}
+
+
+def seconds_by_day(intervals, tz, window_start, window_end):
+    """Секунды по локальным дням. Пересекающиеся интервалы считаются один раз."""
+    ivs = sorted((max(a, window_start), min(b, window_end)) for a, b in intervals)
+    merged = []
+    for a, b in ivs:
+        if a >= b:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    per_day = {}
+    for a, b in merged:
+        cur = a
+        while cur < b:
+            d = datetime.fromtimestamp(cur, tz).date()
+            nxt = datetime.combine(d + timedelta(days=1), datetime.min.time(), tz).timestamp()
+            end = min(b, nxt)
+            per_day[d] = per_day.get(d, 0) + (end - cur)
+            cur = end
+    return per_day
+
+
+def available_by_day(states, tz, window_start, window_end, work_states):
+    """Секунды в рабочих статусах по локальным дням (факт, по agent states)."""
+    return seconds_by_day([(x["start_time"], x["end_time"]) for x in states
+                           if x.get("state") in work_states], tz, window_start, window_end)
+
+
+def scheduled_work_by_day(activities, tz, window_start, window_end):
+    """Секунды рабочих активностей в расписании по локальным дням."""
+    return seconds_by_day([(x["start_time"], x["end_time"]) for x in activities
+                           if x.get("type_id") not in NON_WORK_TYPES], tz, window_start, window_end)
+
+
+def fetch_activities(a, agent_id, t0, t1):
+    data = a.get("/activities", start_time=int(t0), end_time=int(t1), agents=agent_id)
+    acts = data.get("activities", {}) if isinstance(data, dict) else {}
+    return list(acts.values()) if isinstance(acts, dict) else list(acts)
+
+
+def fetch_states(a, agent_id, t0, t1):
+    out, offset = [], 0
+    while True:
+        data = a.get(f"/agents/states/{agent_id}", start_time=int(t0), end_time=int(t1), offset=offset)
+        page = data.get("agent_states", []) if isinstance(data, dict) else []
+        out.extend(page)
+        offset += len(page)
+        total = data.get("total") if isinstance(data, dict) else None
+        if not page or total is None or offset >= total:
+            return out
+
+
+def shift_rows(cfg, date_from, date_to, min_hours, work_states, only_email=None, debug=False,
+               source="schedule", holidays=True):
+    """Список (email, date, day_type, hours): кто работал в выходной (сб/вс) или праздник (по календарю HiBob)."""
+    a = Assembled(cfg)
+    hb = HiBob(cfg) if holidays else None
+    per_person = []
+    seen = set()
+    for person in a.people().values():
+        aid = person.get("agent_id")
+        if not aid or aid in seen:
+            continue
+        seen.add(aid)
+        email = (person.get("email") or "").strip().lower()
+        if only_email and email != only_email:
+            continue
+        tz = ZoneInfo(person.get("timezone") or cfg.default_tz)
+        t0 = datetime.combine(date_from, datetime.min.time(), tz).timestamp()
+        t1 = datetime.combine(date_to, datetime.min.time(), tz).timestamp()
+        try:
+            if source == "schedule":
+                days_map = scheduled_work_by_day(fetch_activities(a, aid, t0, t1), tz, t0, t1)
+            else:
+                states = fetch_states(a, aid, t0, t1)
+                days_map = available_by_day(states, tz, t0, t1, work_states)
+        except ApiError as e:
+            print(f"! {email}: {e}", file=sys.stderr)
+            continue
+        per_person.append((email, days_map))
+
+    hol, hol_site, emp_cal = {}, {}, {}   # emp_cal: email -> (calendarId, siteId)
+    if hb:
+        try:
+            hol = hb.holidays_by_calendar(date_from, date_to - timedelta(days=1))
+            hol_site = hb.holidays_by_site
+            emp_cal = hb.employees_bulk()
+        except ApiError as e:
+            print(f"! праздники HiBob недоступны, считаю только выходные: {e}", file=sys.stderr)
+            hol, hol_site, emp_cal = {}, {}, {}
+
+    rows = []
+    for email, days_map in per_person:
+        cal_id, site_id = emp_cal.get(email, (None, None))
+        if cal_id:
+            holidays_of = hol.get(str(cal_id), {})
+        elif site_id:
+            holidays_of = hol_site.get(str(site_id), {})
+        else:
+            holidays_of = {}
+        for day, secs in sorted(days_map.items()):
+            if secs < min_hours * 3600:
+                continue
+            if day in holidays_of:
+                rows.append((email, day.isoformat(), "праздник: " + holidays_of[day].replace(",", " "), round(secs / 3600, 1)))
+            elif day.weekday() >= 5:
+                rows.append((email, day.isoformat(), "суббота" if day.weekday() == 5 else "воскресенье",
+                             round(secs / 3600, 1)))
+    return rows
+
+
+def shift_report(*args, **kwargs):
+    print("email,date,day_type,hours_worked")
+    for r in shift_rows(*args, **kwargs):
+        print(",".join(str(x) for x in r))
+
+
+def day_en(day_type):
+    """Описание для HiBob всегда на английском."""
+    if day_type.startswith("праздник: "):
+        return "public holiday: " + day_type[len("праздник: "):]
+    return {"суббота": "Saturday", "воскресенье": "Sunday"}.get(day_type, day_type)
+
+
+def shift_sync(cfg, date_from, date_to, min_hours, only_email, apply):
+    """Создаёт в HiBob заявки Shift (1 день) за выходные/праздничные дни, когда сотрудник работал."""
+    ctx = Context(cfg, Assembled(cfg), HiBob(cfg), State(cfg.state_path))
+    rows = shift_rows(cfg, date_from, date_to, min_hours, set(), only_email, source="schedule", holidays=True)
+    counts = {"создано": 0, "без изменений": 0, "пропуск": 0, "на проверку": 0, "ОШИБКА": 0}
+    for email, day, day_type, hours in rows:
+        key = f"shift:{email}:{day}"
+        if ctx.state.get_link(key):
+            counts["без изменений"] += 1
+            continue
+        try:
+            emp_id = ctx.hibob.employee_id(email)
+        except ApiError as e:
+            print(f"! {email}: {e}")
+            counts["ОШИБКА"] += 1
+            continue
+        if not emp_id:
+            report_review(ctx, key, email, "сотрудник не найден в HiBob по email")
+            counts["на проверку"] += 1
+            continue
+        body = {"requestRangeType": "days", "policyType": cfg.shift_policy,
+                "startDate": day, "startDatePortion": "all_day",
+                "endDate": day, "endDatePortion": "all_day",
+                "description": f"Assembled shift {day} ({day_en(day_type)})"}
+        if cfg.skip_approval:
+            body["skipManagerApproval"] = True
+            if cfg.approver:
+                body["approver"] = cfg.approver
+        print(f"+ {email} {day} {day_type}: {json.dumps(body, ensure_ascii=False)}")
+        if not apply:
+            counts["создано"] += 1
+            continue
+        try:
+            hid = ctx.hibob.create_request(emp_id, body)
+        except ApiError as e:
+            if e.status and 400 <= e.status < 500 and e.status not in (401, 403, 429):
+                if "conflicted" in str(e):
+                    ctx.state.save_link(key, emp_id, "shift", [])
+                    counts["пропуск"] += 1
+                    continue
+                report_review(ctx, key, email, f"HiBob отклонил Shift: {e}")
+                ctx.state.save_link(key, emp_id, "shift", [])
+                counts["на проверку"] += 1
+                continue
+            print(f"! {email} {day}: {e}")
+            counts["ОШИБКА"] += 1
+            continue
+        ctx.state.save_link(key, emp_id, "shift", [hid])
+        counts["создано"] += 1
+    print("\n= " + " / ".join(f"{k} {v}" for k, v in counts.items()))
+    return counts["ОШИБКА"] > 0
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -500,6 +789,34 @@ def main():
     s.add_argument("--since", default="2026-01-01T00:00:00Z",
                    help="заявки, изменённые с этой даты (по умолчанию с начала 2026)")
     sub.add_parser("dump-people")
+    sub.add_parser("dump-activity-types", help="названия типов активностей (id -> название)")
+    s = sub.add_parser("dump-activities", help="расписание (смены) за период, не больше 62 дней")
+    s.add_argument("--from", dest="date_from", required=True, help="YYYY-MM-DD")
+    s.add_argument("--to", dest="date_to", required=True, help="YYYY-MM-DD (не включая)")
+    s.add_argument("--agent", help="agent_id одного сотрудника (по желанию)")
+    s = sub.add_parser("dump-states", help="проба: фактические статусы сотрудника (agent states)")
+    s.add_argument("--agent", required=True, help="agent_id сотрудника")
+    s.add_argument("--from", dest="date_from", required=True, help="YYYY-MM-DD")
+    s.add_argument("--to", dest="date_to", required=True, help="YYYY-MM-DD (не включая)")
+    s = sub.add_parser("shift-report", help="отчёт: кто работал в выходные (без записи в HiBob)")
+    s.add_argument("--from", dest="date_from", required=True, help="YYYY-MM-DD")
+    s.add_argument("--to", dest="date_to", required=True, help="YYYY-MM-DD (не включая)")
+    s.add_argument("--min-hours", type=float, default=4.0, help="сколько часов в рабочем статусе считать сменой")
+    s.add_argument("--states", default="Available", help="рабочие статусы через запятую")
+    s.add_argument("--only-email", help="только один сотрудник")
+    s.add_argument("--debug", action="store_true", help="(не используется)")
+    s.add_argument("--no-holidays", action="store_true", help="не запрашивать праздники из HiBob, только сб/вс")
+    s.add_argument("--source", choices=["schedule", "states"], default="schedule",
+                   help="откуда брать работу: schedule = расписание (по умолчанию), states = фактические статусы")
+    s = sub.add_parser("shift-sync", help="создать в HiBob Shift за работу в выходные/праздники")
+    s.add_argument("--from", dest="date_from", help="YYYY-MM-DD (по умолчанию: сегодня минус --days-back)")
+    s.add_argument("--to", dest="date_to", help="YYYY-MM-DD, не включая (по умолчанию: сегодня)")
+    s.add_argument("--days-back", type=int, default=14)
+    s.add_argument("--min-hours", type=float, default=4.0)
+    s.add_argument("--only-email", help="пилот: только один сотрудник")
+    s.add_argument("--apply", action="store_true", help="реально писать в HiBob")
+    s = sub.add_parser("hibob-holidays-check", help="проверка доступа к праздничным календарям HiBob")
+    s.add_argument("--email", required=True, help="рабочий email любого сотрудника")
     sub.add_parser("hibob-policies")
     s = sub.add_parser("run")
     s.add_argument("--since", help="с какой даты брать изменения (нужно при первом запуске)")
@@ -512,6 +829,63 @@ def main():
     if args.cmd == "hibob-policies":
         cfg = Config(need_assembled=False)
         print(json.dumps(HiBob(cfg).policy_types(), indent=2, ensure_ascii=False))
+        return
+    if args.cmd == "hibob-holidays-check":
+        hb = HiBob(Config(need_assembled=False))
+        emp = hb.employee_id(args.email.strip().lower())
+        print("employee_id:", emp)
+        try:
+            print("\n0) календарь и площадка из карточки сотрудника:", hb.employee_calendar_fields(args.email.strip().lower()))
+        except ApiError as e:
+            print("\n0) карточка сотрудника:", e)
+        for title, path, body in (
+            ("1) календарь сотрудника", "/timeoff/calendars/employees/search",
+             {"filters": [{"fieldId": "/employeeCalendar/employeeId", "operator": "equals", "values": [str(emp)]}]}),
+            ("2) праздники за декабрь", "/timeoff/calendars/events/search",
+             {"filters": [{"fieldId": "/calendarEvent/startDate", "operator": "from", "values": ["2026-12-01"]},
+                          {"fieldId": "/calendarEvent/startDate", "operator": "to", "values": ["2026-12-31"]}],
+              "limit": 5}),
+        ):
+            r = http("POST", f"{hb.cfg.hibob_base}{path}", auth=hb.auth,
+                     headers={"Accept": "application/json"}, json=body)
+            print(f"\n{title}: HTTP {r.status_code}")
+            print(r.text[:600])
+        return
+    if args.cmd == "dump-activity-types":
+        a = Assembled(Config(need_hibob=False))
+        data = a.get("/activity_types")
+        items = data.get("activity_types", data) if isinstance(data, dict) else data
+        items = items.values() if isinstance(items, dict) else items
+        for t in items:
+            print(t.get("id"), "|", t.get("name"))
+        return
+    if args.cmd == "shift-sync":
+        cfg = Config()
+        today = datetime.now(ZoneInfo(cfg.default_tz)).date()
+        d_to = datetime.fromisoformat(args.date_to).date() if args.date_to else today
+        d_from = datetime.fromisoformat(args.date_from).date() if args.date_from else d_to - timedelta(days=args.days_back)
+        sys.exit(1 if shift_sync(cfg, d_from, d_to, args.min_hours,
+                                 args.only_email.strip().lower() if args.only_email else None, args.apply) else 0)
+    if args.cmd == "shift-report":
+        cfg = Config(need_hibob=not args.no_holidays)
+        shift_report(cfg, datetime.fromisoformat(args.date_from).date(),
+                     datetime.fromisoformat(args.date_to).date(), args.min_hours,
+                     {x.strip() for x in args.states.split(",")},
+                     args.only_email.strip().lower() if args.only_email else None, args.debug, args.source, not args.no_holidays)
+        return
+    if args.cmd in ("dump-activities", "dump-states"):
+        cfg = Config(need_hibob=False)
+        a = Assembled(cfg)
+        t0 = parse_since(args.date_from + "T00:00:00Z")
+        t1 = parse_since(args.date_to + "T00:00:00Z")
+        if args.cmd == "dump-activities":
+            params = {"start_time": int(t0), "end_time": int(t1)}
+            if args.agent:
+                params["agents"] = args.agent
+            out = a.get("/activities", **params)
+        else:
+            out = a.get(f"/agents/states/{args.agent}", start_time=int(t0), end_time=int(t1))
+        print(json.dumps(out, indent=2, ensure_ascii=False))
         return
     if args.cmd in ("dump-updates", "dump-request", "dump-people"):
         cfg = Config(need_hibob=False)
