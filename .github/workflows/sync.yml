@@ -45,6 +45,11 @@ jobs:
         continue-on-error: true
         run: python sync_timeoff.py shift-sync --days-back 14 --apply
 
+      - name: Sync overtime
+        id: overtime
+        continue-on-error: true
+        run: python sync_timeoff.py overtime-sync --days-back 14 --apply
+
       - name: Save state
         run: |
           git config user.name "sync-bot"
@@ -58,5 +63,5 @@ jobs:
           fi
 
       - name: Fail if sync had errors
-        if: steps.sync.outcome == 'failure' || steps.shifts.outcome == 'failure'
+        if: steps.sync.outcome == 'failure' || steps.shifts.outcome == 'failure' || steps.overtime.outcome == 'failure'
         run: exit 1
