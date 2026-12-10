@@ -46,6 +46,8 @@ class Config:
         self.approver = env("HIBOB_APPROVER_ID")
         self.default_tz = env("DEFAULT_TZ", "Europe/Nicosia")
         self.shift_policy = env("SHIFT_POLICY", "Shift")
+        self.shift_hours = int(env("SHIFT_HOURS", "8"))
+        self.overtime_policy = env("OVERTIME_POLICY", "Overtime")
         _m = env("MIN_END_DATE")  # не переносить заявки, закончившиеся раньше этой даты
         self.min_end_date = datetime.fromisoformat(_m).date() if _m else None
         self.only_email = None  # пилот: переносить заявки только этого сотрудника (--only-email)
@@ -216,6 +218,38 @@ class HiBob:
             return (str(cal) if cal not in (None, "") else None, str(site) if site not in (None, "") else None)
         return (None, None)
 
+    def employee_ids_bulk(self):
+        """Один запрос на всех: {email: employeeId}."""
+        body = {"fields": ["root.id", "root.email"]}
+        data = self._call("POST", "/people/search", json=body).json()
+        out = {}
+        for e in data.get("employees", []):
+            email = ((e.get("root") or {}).get("email") or e.get("root.email") or e.get("email") or "").strip().lower()
+            eid = e.get("id") or (e.get("root") or {}).get("id") or e.get("root.id")
+            if email and eid:
+                out[email] = str(eid)
+        return out
+
+    def whosout(self, date_from, date_to):
+        """Заявки (включая ожидающие) за период, кусками по 31 дню."""
+        outs, d = [], date_from
+        while d < date_to:
+            end = min(d + timedelta(days=30), date_to)
+            params = {"from": d.isoformat(), "to": end.isoformat(), "includePending": "true",
+                      "includeHourly": "true", "includeWorkingRequests": "true", "includePrivate": "true"}
+            try:
+                data = self._call("GET", "/timeoff/whosout", params=params).json()
+            except ApiError as e:
+                if e.status not in (400, 403):
+                    raise
+                print(f"! includePrivate недоступен ({e.status}), приватные политики будут скрыты как Out of office",
+                      file=sys.stderr)
+                params.pop("includePrivate")
+                data = self._call("GET", "/timeoff/whosout", params=params).json()
+            outs.extend(data.get("outs", []))
+            d = end + timedelta(days=1)
+        return outs
+
     def employees_bulk(self):
         """Один запрос на всех: {email: (calendarId, siteId)}."""
         body = {"fields": ["root.id", "root.email", "payroll.employment.calendarId", "work.siteId"]}
@@ -356,6 +390,11 @@ class State:
                          datetime.now(timezone.utc).isoformat()))
         self.db.commit()
 
+    def list_links(self, prefix):
+        rows = self.db.execute("SELECT assembled_id, employee_id, fingerprint, hibob_ids FROM links "
+                               "WHERE assembled_id LIKE ?", (prefix + "%",)).fetchall()
+        return [{"id": r[0], "employee_id": r[1], "fingerprint": r[2], "hibob_ids": json.loads(r[3])} for r in rows]
+
     def delete_link(self, rid):
         self.db.execute("DELETE FROM links WHERE assembled_id=?", (rid,))
         self.db.commit()
@@ -433,6 +472,11 @@ class Context:
 
 def report_review(ctx, rid, email, reason):
     print(f"  ! НА ПРОВЕРКУ: {rid} {email}: {reason}")
+    if os.path.exists(ctx.cfg.review_path):   # не дублируем уже записанную причину
+        with open(ctx.cfg.review_path, newline="", encoding="utf-8") as f:
+            for row in csv.reader(f):
+                if len(row) >= 4 and row[1] == rid and row[3] == reason:
+                    return
     new_file = not os.path.exists(ctx.cfg.review_path)
     with open(ctx.cfg.review_path, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -722,6 +766,12 @@ def shift_report(*args, **kwargs):
         print(",".join(str(x) for x in r))
 
 
+def config_error(e):
+    """Отказ из-за настроек политики в HiBob (не назначена, не принимает часы и т.п.): повторим позже."""
+    t = str(e).lower()
+    return "does_not_exist" in t or "notallowed" in t
+
+
 def day_en(day_type):
     """Описание для HiBob всегда на английском."""
     if day_type.startswith("праздник: "):
@@ -749,9 +799,10 @@ def shift_sync(cfg, date_from, date_to, min_hours, only_email, apply):
             report_review(ctx, key, email, "сотрудник не найден в HiBob по email")
             counts["на проверку"] += 1
             continue
-        body = {"requestRangeType": "days", "policyType": cfg.shift_policy,
-                "startDate": day, "startDatePortion": "all_day",
-                "endDate": day, "endDatePortion": "all_day",
+        # политика Shift в HiBob измеряется в часах: одна смена = SHIFT_HOURS часов (по умолчанию 8)
+        body = {"requestRangeType": "hours", "policyType": cfg.shift_policy,
+                "startDate": day, "endDate": day,
+                "hours": cfg.shift_hours, "minutes": 0,
                 "description": f"Assembled shift {day} ({day_en(day_type)})"}
         if cfg.skip_approval:
             body["skipManagerApproval"] = True
@@ -766,20 +817,220 @@ def shift_sync(cfg, date_from, date_to, min_hours, only_email, apply):
         except ApiError as e:
             if e.status and 400 <= e.status < 500 and e.status not in (401, 403, 429):
                 if "conflicted" in str(e):
-                    ctx.state.save_link(key, emp_id, "shift", [])
+                    print(f"  = пропуск (в HiBob на этот день уже есть другая заявка): {email} {day}")
+                    print(f"    ответ HiBob: {str(e)[:400]}")
+                    ctx.state.save_link(key, emp_id, "shift-h", [])
                     counts["пропуск"] += 1
                     continue
-                report_review(ctx, key, email, f"HiBob отклонил Shift: {e}")
-                ctx.state.save_link(key, emp_id, "shift", [])
+                report_review(ctx, key, email, f"HiBob отклонил Shift: {e}"[:200])
+                if not config_error(e):   # политика не назначена: повторим, когда её назначат
+                    ctx.state.save_link(key, emp_id, "shift-h", [])
                 counts["на проверку"] += 1
                 continue
             print(f"! {email} {day}: {e}")
             counts["ОШИБКА"] += 1
             continue
-        ctx.state.save_link(key, emp_id, "shift", [hid])
+        ctx.state.save_link(key, emp_id, "shift-h", [hid])
         counts["создано"] += 1
     print("\n= " + " / ".join(f"{k} {v}" for k, v in counts.items()))
     return counts["ОШИБКА"] > 0
+
+OVERTIME_TYPES = {
+    "3ef79f6d-4007-4cdb-894f-f2a16dd1fc06",  # Overtime
+    "76aefbd8-b369-4461-b578-f1aea40ff576",  # OT- All in Active
+}
+
+
+def overtime_rows(cfg, date_from, date_to, only_email=None):
+    """Список (email, date, minutes): овертайм из расписания Assembled, сумма за локальный день."""
+    a = Assembled(cfg)
+    rows, seen = [], set()
+    for person in a.people().values():
+        aid = person.get("agent_id")
+        if not aid or aid in seen:
+            continue
+        seen.add(aid)
+        email = (person.get("email") or "").strip().lower()
+        if only_email and email != only_email:
+            continue
+        tz = ZoneInfo(person.get("timezone") or cfg.default_tz)
+        t0 = datetime.combine(date_from, datetime.min.time(), tz).timestamp()
+        t1 = datetime.combine(date_to, datetime.min.time(), tz).timestamp()
+        try:
+            acts = fetch_activities(a, aid, t0, t1)
+        except ApiError as e:
+            print(f"! {email}: {e}", file=sys.stderr)
+            continue
+        ivs = [(x["start_time"], x["end_time"]) for x in acts if x.get("type_id") in OVERTIME_TYPES]
+        for day, secs in sorted(seconds_by_day(ivs, tz, t0, t1).items()):
+            minutes = int(round(secs / 60))
+            if minutes > 0:
+                rows.append((email, day.isoformat(), minutes))
+    return rows
+
+
+def overtime_report(*args, **kwargs):
+    print("email,date,minutes")
+    for r in overtime_rows(*args, **kwargs):
+        print(",".join(str(x) for x in r))
+
+
+def overtime_sync(cfg, date_from, date_to, only_email, apply):
+    """Овертайм как взятый отпуск в HiBob: одна заявка Overtime на день, в часах и минутах."""
+    ctx = Context(cfg, Assembled(cfg), HiBob(cfg), State(cfg.state_path))
+    counts = {"создано": 0, "обновлено": 0, "без изменений": 0, "пропуск": 0, "на проверку": 0, "ОШИБКА": 0}
+    for email, day, minutes in overtime_rows(cfg, date_from, date_to, only_email):
+        key = f"overtime:{email}:{day}"
+        fp = str(minutes)
+        link = ctx.state.get_link(key)
+        if link and link["fingerprint"] == fp:
+            counts["без изменений"] += 1
+            continue
+        try:
+            emp_id = ctx.hibob.employee_id(email)
+        except ApiError as e:
+            print(f"! {email}: {e}")
+            counts["ОШИБКА"] += 1
+            continue
+        if not emp_id:
+            report_review(ctx, key, email, "сотрудник не найден в HiBob по email")
+            counts["на проверку"] += 1
+            continue
+        body = {"requestRangeType": "hours", "policyType": cfg.overtime_policy,
+                "startDate": day, "endDate": day, "hours": minutes // 60, "minutes": minutes % 60,
+                "description": f"Assembled overtime {day} ({minutes} min)"}
+        if cfg.skip_approval:
+            body["skipManagerApproval"] = True
+            if cfg.approver:
+                body["approver"] = cfg.approver
+        verb = "обновлено" if link and link["hibob_ids"] else "создано"
+        print(f"+ {email} {day} {minutes} мин ({verb}): {json.dumps(body, ensure_ascii=False)}")
+        if not apply:
+            counts[verb] += 1
+            continue
+        try:
+            if link:
+                cancel_link(ctx, key, link, True)   # овертайм за день изменился: старую заявку заменяем новой
+            hid = ctx.hibob.create_request(emp_id, body)
+        except ApiError as e:
+            if e.status and 400 <= e.status < 500 and e.status not in (401, 403, 429):
+                if "conflicted" in str(e):
+                    print(f"  = пропуск (в HiBob на этот день уже есть другая заявка): {email} {day} {minutes} мин")
+                    print(f"    ответ HiBob: {str(e)[:400]}")
+                    ctx.state.save_link(key, emp_id, fp, [])
+                    counts["пропуск"] += 1
+                    continue
+                report_review(ctx, key, email, f"HiBob отклонил Overtime: {e}"[:200])
+                if not config_error(e):   # политика не назначена: повторим, когда её назначат
+                    ctx.state.save_link(key, emp_id, fp, [])
+                counts["на проверку"] += 1
+                continue
+            print(f"! {email} {day}: {e}")
+            counts["ОШИБКА"] += 1
+            continue
+        ctx.state.save_link(key, emp_id, fp, [hid])
+        counts[verb] += 1
+    print("\n= " + " / ".join(f"{k} {v}" for k, v in counts.items()))
+    return counts["ОШИБКА"] > 0
+
+
+def shift_migrate(cfg, only_email, apply):
+    """Старые смены (заявки на целые дни, созданные скриптом) отменяет в HiBob, чтобы пересоздать их в часах.
+    Заявки, внесённые вручную, не трогает: берём только те, что есть в state.db."""
+    state = State(cfg.state_path)
+    hb = HiBob(cfg) if apply else None
+    old = [l for l in state.list_links("shift:") if l["fingerprint"] == "shift" and l["hibob_ids"]]
+    skipped = [l for l in state.list_links("shift:") if not l["hibob_ids"]]
+    skipped += [l for l in state.list_links("overtime:") if not l["hibob_ids"]]
+    done = failed = 0
+    for l in old:
+        email = l["id"].split(":")[1]
+        if only_email and email != only_email:
+            continue
+        link_ok = True
+        for hid in l["hibob_ids"]:
+            print(f"- отмена старой смены {l['id']} (заявка HiBob {hid})")
+            if not apply:
+                continue
+            try:
+                hb.cancel_request(l["employee_id"], hid)
+            except ApiError as e:
+                if e.status == 404:
+                    print("    уже отсутствует в HiBob")
+                else:
+                    print(f"! {l['id']}: {e}")
+                    link_ok = False
+        if apply and link_ok:
+            state.delete_link(l["id"])
+        elif apply:
+            failed += 1
+        done += 1
+    # дни, пропущенные из-за конфликта, пробуем снова после миграции
+    retry = [l for l in skipped if not only_email or l["id"].split(":")[1] == only_email]
+    if apply:
+        for l in retry:
+            state.delete_link(l["id"])
+    print(f"\n= старых смен к отмене: {done} / сброшено пропущенных для повторной попытки: {len(retry)} / ошибок: {failed}")
+    return failed > 0
+
+
+def shift_replace_old(cfg, date_from, date_to, min_hours, only_email, apply):
+    """Заменяет старые смены (политика SHIFT_OLD_POLICY, целые дни) на новые в часах.
+    Отменяются только заявки на один день, совпадающий с днём, когда по расписанию Assembled
+    сотрудник работал в выходной или праздник. Остальные заявки не трогаются."""
+    old_name = env("SHIFT_OLD_POLICY", "Shift (old)")
+    ctx = Context(cfg, Assembled(cfg), HiBob(cfg), State(cfg.state_path))
+    rows = shift_rows(cfg, date_from, date_to, min_hours, set(), only_email, source="schedule", holidays=True)
+    ids = ctx.hibob.employee_ids_bulk()
+    outs = ctx.hibob.whosout(date_from, date_to - timedelta(days=1))
+    by_emp = {}
+    for o in outs:
+        if (o.get("policyTypeDisplayName") or o.get("policyType")) == old_name:
+            by_emp.setdefault(str(o.get("employeeId")), []).append(o)
+    worked = {}
+    for email, day, day_type, hours in rows:
+        worked.setdefault(email, set()).add(day)
+    todo, review, seen = [], 0, set()
+    for email, days_set in worked.items():
+        eid = ids.get(email)
+        for o in by_emp.get(eid, []):
+            start = o.get("startDate") or o.get("date")
+            end = o.get("endDate") or start
+            rid = o.get("requestId")
+            if not start or rid in seen:
+                continue
+            d0, d1 = datetime.fromisoformat(start).date(), datetime.fromisoformat(end).date()
+            span = [(d0 + timedelta(days=i)).isoformat() for i in range((d1 - d0).days + 1)]
+            hit = [d for d in span if d in days_set]
+            if not hit:
+                continue
+            seen.add(rid)
+            if len(hit) == len(span):
+                todo.append((email, span, rid, eid))
+            else:
+                review += 1
+                print(f"! {email}: старая смена {rid} ({start}..{end}), по расписанию Assembled работал только {hit}: не трогаю")
+    done = failed = 0
+    for email, span, rid, eid in todo:
+        print(f"- отмена {old_name}: {email} {span[0]}..{span[-1]} (заявка {rid})")
+        if not apply:
+            continue
+        try:
+            ctx.hibob.cancel_request(eid, rid)
+        except ApiError as e:
+            if e.status != 404:
+                print(f"! {email} {span[0]}: {e}")
+                failed += 1
+                continue
+        for day in span:
+            for prefix in ("shift", "overtime"):
+                link = ctx.state.get_link(f"{prefix}:{email}:{day}")
+                if link and not link["hibob_ids"]:
+                    ctx.state.delete_link(f"{prefix}:{email}:{day}")
+        done += 1
+    print(f"\n= к отмене: {len(todo)} / отменено: {done} / частично подтверждённых не тронуто: {review} / ошибок: {failed}")
+    return failed > 0
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -814,6 +1065,29 @@ def main():
     s.add_argument("--days-back", type=int, default=14)
     s.add_argument("--min-hours", type=float, default=4.0)
     s.add_argument("--only-email", help="пилот: только один сотрудник")
+    s.add_argument("--apply", action="store_true", help="реально писать в HiBob")
+    s = sub.add_parser("shift-migrate", help="отменить старые смены на целые дни, чтобы пересоздать их в часах")
+    s.add_argument("--only-email")
+    s.add_argument("--apply", action="store_true", help="реально отменять в HiBob")
+    s = sub.add_parser("shift-replace-old", help="отменить старые смены на целые дни (политика Shift (old)) за дни работы по Assembled")
+    s.add_argument("--from", dest="date_from", required=True)
+    s.add_argument("--to", dest="date_to", required=True, help="не включая")
+    s.add_argument("--min-hours", type=float, default=4.0)
+    s.add_argument("--only-email")
+    s.add_argument("--apply", action="store_true")
+    s = sub.add_parser("hibob-whosout-check", help="что HiBob отдаёт по заявкам за период (диагностика)")
+    s.add_argument("--from", dest="date_from", required=True)
+    s.add_argument("--to", dest="date_to", required=True)
+    s.add_argument("--email", help="показать заявки одного сотрудника")
+    s = sub.add_parser("overtime-report", help="овертайм из Assembled по дням, без записи в HiBob")
+    s.add_argument("--from", dest="date_from", required=True, help="YYYY-MM-DD")
+    s.add_argument("--to", dest="date_to", required=True, help="YYYY-MM-DD, не включая")
+    s.add_argument("--only-email")
+    s = sub.add_parser("overtime-sync", help="создать в HiBob заявки Overtime (в минутах)")
+    s.add_argument("--from", dest="date_from")
+    s.add_argument("--to", dest="date_to")
+    s.add_argument("--days-back", type=int, default=14)
+    s.add_argument("--only-email")
     s.add_argument("--apply", action="store_true", help="реально писать в HiBob")
     s = sub.add_parser("hibob-holidays-check", help="проверка доступа к праздничным календарям HiBob")
     s.add_argument("--email", required=True, help="рабочий email любого сотрудника")
@@ -859,6 +1133,43 @@ def main():
         for t in items:
             print(t.get("id"), "|", t.get("name"))
         return
+    if args.cmd == "shift-replace-old":
+        cfg = Config()
+        sys.exit(1 if shift_replace_old(cfg, datetime.fromisoformat(args.date_from).date(),
+                                        datetime.fromisoformat(args.date_to).date(), args.min_hours,
+                                        args.only_email.strip().lower() if args.only_email else None, args.apply) else 0)
+    if args.cmd == "hibob-whosout-check":
+        hb = HiBob(Config(need_assembled=False))
+        outs = hb.whosout(datetime.fromisoformat(args.date_from).date(), datetime.fromisoformat(args.date_to).date())
+        names = {}
+        for o in outs:
+            k = (o.get("policyTypeDisplayName"), o.get("policyType"), o.get("type"))
+            names[k] = names.get(k, 0) + 1
+        print("всего заявок:", len(outs))
+        for k, v in sorted(names.items(), key=lambda x: -x[1]):
+            print(v, k)
+        if args.email:
+            eid = hb.employee_ids_bulk().get(args.email.strip().lower())
+            print("\nemployeeId:", eid)
+            for o in outs:
+                if str(o.get("employeeId")) == str(eid):
+                    print(json.dumps(o, ensure_ascii=False))
+        return
+    if args.cmd == "shift-migrate":
+        cfg = Config(need_assembled=False)
+        sys.exit(1 if shift_migrate(cfg, args.only_email.strip().lower() if args.only_email else None, args.apply) else 0)
+    if args.cmd == "overtime-report":
+        overtime_report(Config(need_hibob=False), datetime.fromisoformat(args.date_from).date(),
+                        datetime.fromisoformat(args.date_to).date(),
+                        args.only_email.strip().lower() if args.only_email else None)
+        return
+    if args.cmd == "overtime-sync":
+        cfg = Config()
+        today = datetime.now(ZoneInfo(cfg.default_tz)).date()
+        d_to = datetime.fromisoformat(args.date_to).date() if args.date_to else today
+        d_from = datetime.fromisoformat(args.date_from).date() if args.date_from else d_to - timedelta(days=args.days_back)
+        sys.exit(1 if overtime_sync(cfg, d_from, d_to,
+                                    args.only_email.strip().lower() if args.only_email else None, args.apply) else 0)
     if args.cmd == "shift-sync":
         cfg = Config()
         today = datetime.now(ZoneInfo(cfg.default_tz)).date()
