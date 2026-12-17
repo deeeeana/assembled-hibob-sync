@@ -1,0 +1,2 @@
+time,assembled_request_id,email,reason
+2026-12-17T16:50:40,8bd40cc9-db25-43bc-83a4-ec2e367d0606,j.ormian@pnlfin.tech,"HiBob отклонил заявку: HiBob POST /timeoff/employees/3982355059810763202/requests -> 400: {""key"":""timeoff_reject_reason.zeroDurationRequestOnNonWorkingDay.onBehalf"",""error"":""Employee isn’t working on Saturday."",""args"":[""Saturday""]}"
